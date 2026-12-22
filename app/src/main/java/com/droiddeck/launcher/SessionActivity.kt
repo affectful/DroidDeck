@@ -5319,12 +5319,30 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
             }
         }
     }
-    private val refreshTargetListener = WaylandCompositor.RefreshTargetListener { refresh, frameRate ->
-        runOnUiThread {
-            if (isDestroyed) return@runOnUiThread
-            if (guestRefreshTarget.update(refresh, frameRate)) {
+    private val pendingRefreshWithdrawal = object : Runnable {
+        override fun run() {
+            if (isDestroyed) return
+            if (guestRefreshTarget.flushPendingWithdrawal()) {
                 if (contentCadence.reset()) Log.i(TAG, "perf: steady content rate 0 fps")
                 applyOutputPacing()
+            } else {
+                guestRefreshTarget.pendingWithdrawalDelayMs()?.let { delay ->
+                    uiHandler.postDelayed(this, delay)
+                }
+            }
+        }
+    }
+    private val refreshTargetListener = WaylandCompositor.RefreshTargetListener { refresh, frameRate, ownerDestroyed ->
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            uiHandler.removeCallbacks(pendingRefreshWithdrawal)
+            if (guestRefreshTarget.update(refresh, frameRate, ownerDestroyed)) {
+                if (contentCadence.reset()) Log.i(TAG, "perf: steady content rate 0 fps")
+                applyOutputPacing()
+            } else {
+                guestRefreshTarget.pendingWithdrawalDelayMs()?.let { delay ->
+                    uiHandler.postDelayed(pendingRefreshWithdrawal, delay)
+                }
             }
         }
     }
@@ -8996,6 +9014,7 @@ class SessionActivity : ComponentActivity(), SurfaceHolder.Callback, com.droidde
         if (drawerXr) com.droiddeck.launcher.session.xr.XrPanels.hideMenu()
         uiHandler.removeCallbacks(panelHeldCheck)
         uiHandler.removeCallbacks(panelHeldRetry)
+        uiHandler.removeCallbacks(pendingRefreshWithdrawal)
         synchronized(frameGenGlobalLock) {
             frameGenActivityActive = false
             frameGenRequests.incrementAndGet()
