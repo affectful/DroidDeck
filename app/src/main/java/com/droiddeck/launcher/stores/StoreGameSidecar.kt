@@ -28,6 +28,10 @@ class StoreGameSidecar(
 ) {
     val isInstalled: Boolean get() = state == STATE_INSTALLED
 
+    val isMac: Boolean get() = extra[PLATFORM] == MAC
+
+    fun belongsTo(store: Store, id: String): Boolean = this.store == store && this.id == id
+
     fun exeFile(folder: File): File = File(folder, exe)
     fun launcherFile(folder: File): File? = launcher?.takeIf { it.isNotEmpty() }?.let { File(folder, it) }
 
@@ -61,16 +65,18 @@ class StoreGameSidecar(
         if (extra.isNotEmpty()) put("extra", JSONObject(extra as Map<*, *>))
     }
 
-    fun write(folder: File) {
-        folder.mkdirs()
-        val file = File(folder, FILE_NAME)
-        val tmp = File.createTempFile("$FILE_NAME.", ".tmp", folder)
-        try {
-            tmp.writeText(toJson().toString(2))
-            StoreLaunch.atomicMove(tmp, file)
-        } catch (e: Throwable) {
-            tmp.delete()
-            throw e
+    fun write(folder: File, create: Boolean = true) {
+        synchronized(lock) {
+            if (create) folder.mkdirs()
+            val file = File(folder, FILE_NAME)
+            val tmp = File.createTempFile("$FILE_NAME.", ".tmp", folder)
+            try {
+                tmp.writeText(toJson().toString(2))
+                StoreLaunch.atomicMove(tmp, file)
+            } catch (e: Throwable) {
+                tmp.delete()
+                throw e
+            }
         }
     }
 
@@ -83,6 +89,7 @@ class StoreGameSidecar(
         /** In [extra]: the build's platform; absent means Windows. */
         const val PLATFORM = "platform"
         const val LINUX = "linux"
+        const val MAC = "mac"
 
         fun file(folder: File): File = File(folder, FILE_NAME)
 
@@ -91,24 +98,26 @@ class StoreGameSidecar(
                 .mapNotNull { read(it) }
                 .firstOrNull { it.store == store && it.id == id }
 
-        fun updateEpic(folder: File, change: (EpicOptions) -> EpicOptions): StoreGameSidecar? = synchronized(StoreLaunch.launcherLock) {
-            val current = read(folder) ?: return@synchronized null
-            val next = current.copy(epic = change(current.epic))
-            next.write(folder)
-            read(folder)?.takeIf { it.epic == next.epic }
+        private val lock = Any()
+
+        fun <T> withoutUpdates(block: () -> T): T = synchronized(lock, block)
+
+        fun update(folder: File, change: (StoreGameSidecar) -> StoreGameSidecar?): StoreGameSidecar? = synchronized(lock) {
+            read(folder)?.let(change)?.also { next ->
+                runCatching { next.write(folder, create = false) }.onFailure { if (folder.isDirectory) throw it }
+            }?.let { read(folder) }
         }
 
-        fun updateCloud(folder: File, on: Boolean): StoreGameSidecar? = synchronized(StoreLaunch.launcherLock) {
-            val current = read(folder) ?: return@synchronized null
-            current.copy(cloud = on).write(folder)
-            read(folder)?.takeIf { it.cloud == on }
+        fun updateEpic(folder: File, change: (EpicOptions) -> EpicOptions): StoreGameSidecar? {
+            var next: EpicOptions? = null
+            return update(folder) { current -> current.copy(epic = change(current.epic).also { next = it }) }?.takeIf { it.epic == next }
         }
 
-        fun updateAchievements(folder: File, on: Boolean): StoreGameSidecar? = synchronized(StoreLaunch.launcherLock) {
-            val current = read(folder) ?: return@synchronized null
-            current.copy(achievements = on).write(folder)
-            read(folder)?.takeIf { it.achievements == on }
-        }
+        fun updateCloud(folder: File, on: Boolean): StoreGameSidecar? =
+            update(folder) { it.copy(cloud = on) }?.takeIf { it.cloud == on }
+
+        fun updateAchievements(folder: File, on: Boolean): StoreGameSidecar? =
+            update(folder) { it.copy(achievements = on) }?.takeIf { it.achievements == on }
 
         fun read(folder: File): StoreGameSidecar? {
             val f = file(folder)
@@ -130,7 +139,7 @@ class StoreGameSidecar(
             val workdir = if (!o.has("workdir")) null else o.optString("workdir", "")
                 .replace('\\', '/').removePrefix("./").trimEnd('/')
                 .let { if (it.isEmpty() || it == ".") "" else it.takeIf(::relativeInside) }
-            val args = o.optJSONArray("args")?.let { a -> List(a.length()) { a.optString(it) }.filter { it.isNotEmpty() } } ?: emptyList()
+            val args = o.optJSONArray("args")?.let { a -> List(a.length()) { a.optString(it) }.filter { store == Store.GOG || it.isNotEmpty() } } ?: emptyList()
             val env = LinkedHashMap<String, String>()
             o.optJSONObject("env")?.let { e -> e.keys().forEach { k -> env[k] = e.optString(k) } }
             val extra = LinkedHashMap<String, String>()
