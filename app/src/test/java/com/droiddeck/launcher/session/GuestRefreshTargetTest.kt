@@ -134,15 +134,36 @@ class GuestRefreshTargetTest {
     }
 
     @Test
-    fun explicitZeroWithdrawalFlushesAndRetainsGraceEchoProtection() {
+    fun replacementOwnerAcceptedAfterDeferredZeroWithdrawalFlushesDuringGrace() {
         val t = target()
-        assertTrue(t.update(165, 0))
+        assertTrue(t.update(165, 0, owner = 1))
+        t.notePanelTarget(cadenceActive = true, selectedHz = 120, baseHz = 165)
+        t.notePanelTarget(cadenceActive = false, selectedHz = 165, baseHz = 165)
+
+        // Owner 1 withdraws and flushes while grace remains active.
+        nowMs += 100L
+        assertFalse(t.update(0, 0, owner = 1))
+        nowMs += GuestRefreshTarget.WITHDRAWAL_DEFER_MS
+        assertTrue(t.flushPendingWithdrawal())
+        assertEquals(0, t.refresh)
+
+        // Owner 2 requests 120 Hz during Owner 1's grace window and must be accepted.
+        nowMs += 100L
+        assertTrue(t.update(120, 0, owner = 2))
+        assertEquals(120, t.refresh)
+        assertEquals(0, t.frameRate)
+    }
+
+    @Test
+    fun explicitZeroWithdrawalFlushesAndRestoresPreferenceIfDelayedEchoArrives() {
+        val t = target()
+        assertTrue(t.update(165, 0, owner = 1))
         t.notePanelTarget(cadenceActive = true, selectedHz = 120, baseHz = 165)
         t.notePanelTarget(cadenceActive = false, selectedHz = 165, baseHz = 165)
 
         // Client sends (0, 0) during grace; withdrawal flushes after WITHDRAWAL_DEFER_MS.
         nowMs += 100L
-        assertFalse(t.update(0, 0))
+        assertFalse(t.update(0, 0, owner = 1))
         assertEquals(GuestRefreshTarget.WITHDRAWAL_DEFER_MS, t.pendingWithdrawalDelayMs())
         assertEquals(165, t.refresh)
 
@@ -157,15 +178,60 @@ class GuestRefreshTargetTest {
         assertEquals(0, t.refresh)
         assertEquals(0, t.frameRate)
 
-        // Delayed 120 Hz cadence echo still arriving inside the remaining grace window is rejected.
+        // Delayed 120 Hz cadence echo from Owner 1 proves the zero was a cadence prelude:
+        // reject 120 Hz and restore the original 165 Hz preference.
         nowMs += 100L
-        assertFalse(t.update(120, 0))
-        assertEquals(0, t.refresh)
+        assertTrue(t.update(120, 0, owner = 1))
+        assertEquals(165, t.refresh)
+        assertEquals(0, t.frameRate)
 
         // Once the grace window expires, 120 Hz is accepted as a genuine preference.
         nowMs += GuestRefreshTarget.ECHO_GRACE_MS
-        assertTrue(t.update(120, 0))
+        assertTrue(t.update(120, 0, owner = 1))
         assertEquals(120, t.refresh)
+    }
+
+    @Test
+    fun unifiedLimiterDelayedEchoRejectedAfterWithdrawalFlushWhenCadenceReleasedBeforeFlush() {
+        val t = target()
+        assertTrue(t.update(165, 165, owner = 1))
+        t.notePanelTarget(cadenceActive = true, selectedHz = 120, baseHz = 165)
+        t.notePanelTarget(cadenceActive = false, selectedHz = 165, baseHz = 165)
+
+        // Deferred (0, 165) withdrawal flushes while grace is active.
+        nowMs += 100L
+        assertFalse(t.update(0, 165, owner = 1))
+        nowMs += GuestRefreshTarget.WITHDRAWAL_DEFER_MS
+        assertTrue(t.flushPendingWithdrawal())
+        assertEquals(0, t.refresh)
+        assertEquals(165, t.frameRate)
+
+        // Delayed unified (120, 120) echo is rejected and restores (165, 165).
+        nowMs += 100L
+        assertTrue(t.update(120, 120, owner = 1))
+        assertEquals(165, t.refresh)
+        assertEquals(165, t.frameRate)
+    }
+
+    @Test
+    fun unifiedLimiterDelayedEchoRejectedAfterWithdrawalFlushDuringActiveCadence() {
+        val t = target()
+        assertTrue(t.update(165, 165, owner = 1))
+        t.notePanelTarget(cadenceActive = true, selectedHz = 120, baseHz = 165)
+
+        // Deferred (0, 165) withdrawal flushes before cadence releases.
+        nowMs += 100L
+        assertFalse(t.update(0, 165, owner = 1))
+        nowMs += GuestRefreshTarget.WITHDRAWAL_DEFER_MS
+        assertTrue(t.flushPendingWithdrawal())
+        assertEquals(0, t.refresh)
+        assertEquals(165, t.frameRate)
+
+        // Delayed unified (120, 120) echo is still rejected and restores (165, 165).
+        nowMs += 100L
+        assertTrue(t.update(120, 120, owner = 1))
+        assertEquals(165, t.refresh)
+        assertEquals(165, t.frameRate)
     }
 
     @Test

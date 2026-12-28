@@ -144,6 +144,7 @@ public final class WaylandCompositor {
 
     private static final com.droiddeck.launcher.session.GuestRefreshTarget guestRefreshTarget =
             new com.droiddeck.launcher.session.GuestRefreshTarget();
+    private static volatile int rawRefreshTargetFrameRate;
     private static RefreshTargetListener refreshTargetListener;
 
     public static synchronized void setRefreshTargetListener(RefreshTargetListener l) {
@@ -162,7 +163,7 @@ public final class WaylandCompositor {
     }
 
     public static int refreshTargetFrameRate() {
-        return guestRefreshTarget.getFrameRate();
+        return rawRefreshTargetFrameRate;
     }
 
     public static void notePanelRefreshTarget(boolean cadenceActive, int selectedHz, int baseHz) {
@@ -203,6 +204,9 @@ public final class WaylandCompositor {
 
     @SuppressWarnings("unused")
     static synchronized void onRefreshTarget(int refresh, int frameRate, int ownerId) {
+        rawRefreshTargetFrameRate =
+                ownerId == com.droiddeck.launcher.session.GuestRefreshTarget.OWNER_DESTROYED
+                        ? 0 : Math.max(frameRate, 0);
         boolean hadPending = guestRefreshTarget.pendingWithdrawalDelayMs() != null;
         boolean changed = guestRefreshTarget.update(refresh, frameRate, ownerId);
         RefreshTargetListener l = refreshTargetListener;

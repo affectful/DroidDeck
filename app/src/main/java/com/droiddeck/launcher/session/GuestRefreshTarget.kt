@@ -23,6 +23,11 @@ class GuestRefreshTarget(
     private var graceRefreshHz: Int = 0
     private var graceUntilMs: Long = 0L
     private var graceEchoSeen: Boolean = false
+    private var graceOwnerId: Int = 0
+    private var graceUnifiedLimiter: Boolean = false
+    private var hasWithdrawnSnapshot: Boolean = false
+    private var withdrawnRefresh: Int = 0
+    private var withdrawnFrameRate: Int = 0
     private var pendingWithdrawal: Boolean = false
     private var pendingWithdrawalFrameRate: Int = 0
     private var pendingWithdrawalAtMs: Long = 0L
@@ -37,9 +42,13 @@ class GuestRefreshTarget(
         if (cadenceActive && selectedHz > 0 && selectedHz != baseHz) {
             if (cadenceRefreshHz != selectedHz) {
                 if (cadenceRefreshHz > 0) {
-                    graceRefreshHz = cadenceRefreshHz
-                    graceUntilMs = now + ECHO_GRACE_MS
-                    graceEchoSeen = echoSeen
+                    enterGrace(
+                        hz = cadenceRefreshHz,
+                        untilMs = now + ECHO_GRACE_MS,
+                        seen = echoSeen,
+                        originOwner = ownerId,
+                        unified = isUnifiedLimiter(),
+                    )
                 } else if (graceRefreshHz == selectedHz) {
                     clearGrace()
                 }
@@ -47,9 +56,13 @@ class GuestRefreshTarget(
                 echoSeen = false
             }
         } else if (cadenceRefreshHz > 0) {
-            graceRefreshHz = cadenceRefreshHz
-            graceUntilMs = now + ECHO_GRACE_MS
-            graceEchoSeen = echoSeen
+            enterGrace(
+                hz = cadenceRefreshHz,
+                untilMs = now + ECHO_GRACE_MS,
+                seen = echoSeen,
+                originOwner = ownerId,
+                unified = isUnifiedLimiter(),
+            )
             cadenceRefreshHz = 0
             echoSeen = false
         }
@@ -83,10 +96,13 @@ class GuestRefreshTarget(
         }
         val ownerChanged = ownerId != 0 && owner != ownerId
         if (!ownerChanged) {
-            if (isZeroRefreshEcho(cleanRefresh, cleanFrameRate)) {
+            if (isZeroRefreshEcho(cleanRefresh, cleanFrameRate, owner)) {
                 if (cleanRefresh == refresh && cleanFrameRate == frameRate) {
                     clearPendingWithdrawal()
-                    if (cleanRefresh == 0 && cleanFrameRate == 0) ownerId = 0
+                    if (cleanRefresh == 0 && cleanFrameRate == 0) {
+                        if (graceRefreshHz > 0 && graceOwnerId == 0) graceOwnerId = ownerId
+                        ownerId = 0
+                    }
                     if (cadenceRefreshHz == 0 && graceRefreshHz > 0 && graceEchoSeen) {
                         clearGrace()
                     }
@@ -99,10 +115,21 @@ class GuestRefreshTarget(
                 }
                 return flushedWithdrawal
             }
-            if (isCadenceRateEcho(cleanRefresh, cleanFrameRate)) {
+            if (isCadenceRateEcho(cleanRefresh, cleanFrameRate, owner)) {
                 clearPendingWithdrawal()
                 if (cadenceRefreshHz > 0 && cleanRefresh == cadenceRefreshHz) echoSeen = true
-                if (graceRefreshHz > 0 && cleanRefresh == graceRefreshHz) graceEchoSeen = true
+                if (graceRefreshHz > 0 && cleanRefresh == graceRefreshHz &&
+                    (graceOwnerId == 0 || owner == graceOwnerId)
+                ) {
+                    graceEchoSeen = true
+                    if (hasWithdrawnSnapshot) {
+                        refresh = withdrawnRefresh
+                        frameRate = withdrawnFrameRate
+                        ownerId = if (refresh > 0 || frameRate > 0) owner else 0
+                        clearWithdrawnSnapshot()
+                        return true
+                    }
+                }
                 return flushedWithdrawal
             }
         }
@@ -140,26 +167,68 @@ class GuestRefreshTarget(
     }
 
     private fun applyPendingWithdrawal(now: Long): Boolean {
+        val prevRefresh = refresh
+        val prevFrameRate = frameRate
+        val prevOwner = ownerId
+        val wasUnified = isUnifiedLimiter()
         val targetFrameRate = pendingWithdrawalFrameRate
-        val changed = refresh != 0 || frameRate != targetFrameRate
+        val changed = prevRefresh != 0 || prevFrameRate != targetFrameRate
         refresh = 0
         frameRate = targetFrameRate
         if (targetFrameRate == 0) ownerId = 0
         if (cadenceRefreshHz > 0) {
-            graceRefreshHz = cadenceRefreshHz
-            graceUntilMs = now + ECHO_GRACE_MS
-            graceEchoSeen = echoSeen
+            enterGrace(
+                hz = cadenceRefreshHz,
+                untilMs = now + ECHO_GRACE_MS,
+                seen = echoSeen,
+                originOwner = prevOwner,
+                unified = wasUnified,
+            )
             cadenceRefreshHz = 0
             echoSeen = false
+        } else if (graceRefreshHz > 0) {
+            if (graceOwnerId == 0) graceOwnerId = prevOwner
+            if (wasUnified) graceUnifiedLimiter = true
+        }
+        if (graceRefreshHz > 0 && changed) {
+            hasWithdrawnSnapshot = true
+            withdrawnRefresh = prevRefresh
+            withdrawnFrameRate = prevFrameRate
         }
         clearPendingWithdrawal()
         return changed
+    }
+
+    private fun isUnifiedLimiter(): Boolean = frameRate > 0 && frameRate == refresh
+
+    private fun enterGrace(
+        hz: Int,
+        untilMs: Long,
+        seen: Boolean,
+        originOwner: Int,
+        unified: Boolean,
+    ) {
+        graceRefreshHz = hz
+        graceUntilMs = untilMs
+        graceEchoSeen = seen
+        graceOwnerId = originOwner
+        graceUnifiedLimiter = unified
+        clearWithdrawnSnapshot()
+    }
+
+    private fun clearWithdrawnSnapshot() {
+        hasWithdrawnSnapshot = false
+        withdrawnRefresh = 0
+        withdrawnFrameRate = 0
     }
 
     private fun clearGrace() {
         graceRefreshHz = 0
         graceUntilMs = 0L
         graceEchoSeen = false
+        graceOwnerId = 0
+        graceUnifiedLimiter = false
+        clearWithdrawnSnapshot()
     }
 
     private fun clearCadenceTracking() {
@@ -174,25 +243,30 @@ class GuestRefreshTarget(
         pendingWithdrawalAtMs = 0L
     }
 
-    private fun isZeroRefreshEcho(newRefresh: Int, newFrameRate: Int): Boolean {
+    private fun isZeroRefreshEcho(newRefresh: Int, newFrameRate: Int, owner: Int): Boolean {
         if (newRefresh != 0) return false
         val active = cadenceRefreshHz
         val grace = graceRefreshHz
-        if (active <= 0 && grace <= 0) return false
-        val unifiedLimiter = frameRate > 0 && frameRate == refresh
-        return newFrameRate == frameRate ||
-            (unifiedLimiter && newFrameRate > 0 && (newFrameRate == active || newFrameRate == grace))
+        val matchesActive = active > 0
+        val matchesGrace = grace > 0 && (graceOwnerId == 0 || owner == graceOwnerId)
+        if (!matchesActive && !matchesGrace) return false
+        val unified = isUnifiedLimiter()
+        if (newFrameRate == frameRate) return true
+        if (newFrameRate <= 0) return false
+        return (matchesActive && unified && newFrameRate == active) ||
+            (matchesGrace && (unified || graceUnifiedLimiter) && newFrameRate == grace)
     }
 
-    private fun isCadenceRateEcho(newRefresh: Int, newFrameRate: Int): Boolean {
+    private fun isCadenceRateEcho(newRefresh: Int, newFrameRate: Int, owner: Int): Boolean {
         if (newRefresh <= 0) return false
-        val active = cadenceRefreshHz
-        val grace = graceRefreshHz
-        if (active <= 0 && grace <= 0) return false
-        val matchesEchoHz = newRefresh == active || newRefresh == grace
-        if (!matchesEchoHz) return false
-        val unifiedLimiter = frameRate > 0 && frameRate == refresh
-        return newFrameRate == frameRate || (unifiedLimiter && newFrameRate == newRefresh)
+        val matchesActive = cadenceRefreshHz > 0 && newRefresh == cadenceRefreshHz
+        val matchesGrace = graceRefreshHz > 0 && newRefresh == graceRefreshHz &&
+            (graceOwnerId == 0 || owner == graceOwnerId)
+        if (!matchesActive && !matchesGrace) return false
+        val unified = isUnifiedLimiter()
+        if (newFrameRate == frameRate) return true
+        return newFrameRate == newRefresh &&
+            ((matchesActive && unified) || (matchesGrace && (unified || graceUnifiedLimiter)))
     }
 
     private fun expireGrace(now: Long) {
